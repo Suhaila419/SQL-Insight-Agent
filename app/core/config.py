@@ -16,7 +16,7 @@ CONNECTION_STRING = os.getenv("CONNECTION_STRING")
 # Pipeline configuration
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
 
-# نتأكد إن المتغيرات الأساسية موجودة
+
 if not GROQ_API_KEY:
     raise ValueError("GROQ_API_KEY is missing from .env")
 
