@@ -1,15 +1,27 @@
+import logging
 
 from langchain_core.messages import HumanMessage
-import pyodbc
+
+from decimal import Decimal
+from datetime import date, datetime, time
+from typing import Any
 
 from app.schemas.state import TransactionRAGState
-from app.database.connection import get_database_schema, get_db_connection
-from app.services.llm import llm
-from app.services.local_llm import local_llm
-from app.services.summarization import (
-    summarize_batch,
-    reduce_summaries
+from app.database.connection import (
+    get_database_schema,
+    get_db_connection
 )
+from app.services.llm import llm
+from app.services.decomposition import decompose_sql_question
+from app.core.config import MAX_RETRIES
+
+
+logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------
+# 1. Schema Lookup
+# --------------------------------------------------
 
 def schema_lookup_node(state: TransactionRAGState) -> dict:
     """Retrieve the database schema."""
@@ -21,28 +33,71 @@ def schema_lookup_node(state: TransactionRAGState) -> dict:
         "attempts": 0,
         "error": "",
         "rows": [],
-        "columns": []
+        "columns": [],
+        "row_count": 0,
+        "query_results": [],
+        "sub_questions": [],
+        "needs_decomposition": False
     }
 
 
-def generate_sql_node(state: TransactionRAGState) -> dict:
-    """Generate or repair a SQL Server query using Groq."""
+# --------------------------------------------------
+# 2. Query Decomposition
+# --------------------------------------------------
 
-    attempt = state.get("attempts", 0) + 1
+def decompose_question_node(
+    state: TransactionRAGState
+) -> dict:
+    """Split independent analytical tasks when needed."""
+
+    question = state["question"]
+    schema = state["schema"]
+
+    try:
+        result = decompose_sql_question(
+            question=question,
+            schema=schema
+        )
+
+        return {
+            "needs_decomposition": result.needs_decomposition,
+            "sub_questions": result.sub_questions
+        }
+
+    except Exception:
+        logger.exception("Query decomposition failed.")
+
+        # Safe fallback: execute the original question.
+        return {
+            "needs_decomposition": False,
+            "sub_questions": [question]
+        }
+
+
+# --------------------------------------------------
+# 3. SQL Generation Helper
+# --------------------------------------------------
+
+def generate_sql(
+    question: str,
+    schema: str,
+    previous_sql: str = "",
+    previous_error: str = ""
+) -> str:
+    """Generate or repair a SQL Server query using Groq."""
 
     repair_block = ""
 
-    if state.get("error"):
+    if previous_error:
         repair_block = f"""
 Previous SQL Query:
-{state['sql_query']}
+{previous_sql}
 
 SQL Server Error:
-{state['error']}
+{previous_error}
 
 Fix the query based on the error message.
 """
-
 
     prompt = f"""
 You are an expert SQL Server developer.
@@ -50,12 +105,12 @@ You are an expert SQL Server developer.
 Generate a valid read-only T-SQL query using only the provided schema.
 
 Database Schema:
-{state['schema']}
+{schema}
 
 {repair_block}
 
 User Question:
-{state['question']}
+{question}
 
 Rules:
 - Use T-SQL syntax.
@@ -81,6 +136,21 @@ Rules:
         .strip()
     )
 
+    return sql
+
+
+def generate_sql_node(state: TransactionRAGState) -> dict:
+    """Generate or repair SQL for the original question."""
+
+    attempt = state.get("attempts", 0) + 1
+
+    sql = generate_sql(
+        question=state["question"],
+        schema=state["schema"],
+        previous_sql=state.get("sql_query", ""),
+        previous_error=state.get("error", "")
+    )
+
     return {
         "sql_query": sql,
         "attempts": attempt,
@@ -88,23 +158,35 @@ Rules:
     }
 
 
+# --------------------------------------------------
+# 4. SQL Validation and Execution Helpers
+# --------------------------------------------------
 
-def validate_and_execute_node(
-    state: TransactionRAGState
-) -> dict:
-    """Validate SQL, execute it, and stream results into Map summaries."""
+def serialize_value(value: Any) -> Any:
+    """Convert database values into JSON-safe values."""
 
-    sql = state["sql_query"].strip()
+    if isinstance(value, Decimal):
+        return str(value)
+
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+
+    if isinstance(value, bytes):
+        return value.hex()
+
+    return value
+
+
+def validate_sql(sql: str) -> None:
+    """Apply the existing basic read-only SQL checks."""
+
+    sql = sql.strip()
     upper_sql = sql.upper()
 
     if not upper_sql.startswith(("SELECT", "WITH")):
-        return {
-            "error": "Only SELECT or WITH queries are permitted.",
-            "rows": [],
-            "columns": [],
-            "chunk_summaries": [],
-            "row_count": 0
-        }
+        raise ValueError(
+            "Only SELECT or WITH queries are permitted."
+        )
 
     forbidden = (
         "INSERT ", "UPDATE ", "DELETE ", "DROP ",
@@ -112,38 +194,37 @@ def validate_and_execute_node(
     )
 
     if any(word in upper_sql for word in forbidden):
-        return {
-            "error": "Write or DDL statements are not permitted.",
-            "rows": [],
-            "columns": [],
-            "chunk_summaries": [],
-            "row_count": 0
-        }
+        raise ValueError(
+            "Write or DDL statements are not permitted."
+        )
 
-    conn = get_db_connection()
+
+def execute_sql_query(sql: str) -> dict:
+    """Validate and execute one SQL query, retaining its rows."""
+
+    validate_sql(sql)
+
+    conn = None
 
     try:
+        conn = get_db_connection()
         cursor = conn.cursor()
+
         cursor.execute(sql)
+
+        if not cursor.description:
+            raise ValueError(
+                "The SQL query did not return tabular results."
+            )
 
         columns = [
             description[0]
             for description in cursor.description
-        ] if cursor.description else []
+        ]
 
-        if not columns:
-            return {
-                "error": "The SQL query did not return tabular results.",
-                "rows": [],
-                "columns": [],
-                "chunk_summaries": [],
-                "row_count": 0
-            }
-
-        batch_size = 100
-        batch_number = 0
+        rows = []
         row_count = 0
-        chunk_summaries = []
+        batch_size = 500
 
         while True:
             batch = cursor.fetchmany(batch_size)
@@ -151,66 +232,220 @@ def validate_and_execute_node(
             if not batch:
                 break
 
-            batch_number += 1
+            for row in batch:
+                record = {
+                    column: serialize_value(value)
+                    for column, value in zip(columns, row)
+                }
+
+                rows.append(record)
+
             row_count += len(batch)
 
-            batch_rows = [
-                tuple(row)
-                for row in batch
-            ]
-
-            summary = summarize_batch(
-                question=state["question"],
-                columns=columns,
-                rows=batch_rows,
-                batch_number=batch_number
-            )
-
-            chunk_summaries.append(summary)
-
-            print(
-                f"Processed batch {batch_number} "
-                f"| Rows processed: {row_count}"
+            logger.info(
+                "Fetched %s rows so far.",
+                row_count
             )
 
         return {
             "columns": columns,
-            "rows": [],
-            "chunk_summaries": chunk_summaries,
-            "row_count": row_count,
+            "rows": rows,
+            "row_count": row_count
+        }
+
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+# --------------------------------------------------
+# 5. Single Query Execution
+# --------------------------------------------------
+
+def validate_and_execute_node(
+    state: TransactionRAGState
+) -> dict:
+    """Execute the original single-query workflow."""
+
+    try:
+        result = execute_sql_query(
+            state["sql_query"]
+        )
+
+        return {
+            **result,
+            "chunk_summaries": [],
             "error": ""
         }
 
     except Exception as e:
+        logger.exception("SQL execution failed.")
+
         return {
             "error": str(e),
             "rows": [],
             "columns": [],
-            "chunk_summaries": [],
             "row_count": 0
         }
 
-    finally:
-        conn.close()
+
+# --------------------------------------------------
+# 6. Multiple Independent Query Execution
+# --------------------------------------------------
+
+def execute_decomposed_queries_node(
+    state: TransactionRAGState
+) -> dict:
+    """
+    Generate and execute each independent sub-question
+    separately, with an independent retry counter.
+    """
+
+    query_results = []
+    total_attempts = 0
+    total_rows = 0
+
+    for index, sub_question in enumerate(
+        state["sub_questions"],
+        start=1
+    ):
+
+        logger.info(
+            "Executing sub-question %s/%s: %s",
+            index,
+            len(state["sub_questions"]),
+            sub_question
+        )
+
+        previous_sql = ""
+        last_error = ""
+        query_result = None
+        attempts_used = 0
+
+        for attempt in range(1, MAX_RETRIES + 1):
+
+            attempts_used = attempt
+            total_attempts += 1
+
+            try:
+                sql = generate_sql(
+                    question=sub_question,
+                    schema=state["schema"],
+                    previous_sql=previous_sql,
+                    previous_error=last_error
+                )
+
+                previous_sql = sql
+
+                execution = execute_sql_query(sql)
+
+                query_result = {
+                    "sub_question": sub_question,
+                    "status": "completed",
+                    "sql_query": sql,
+                    "attempts": attempts_used,
+                    "columns": execution["columns"],
+                    "rows": execution["rows"],
+                    "row_count": execution["row_count"],
+                    "error": ""
+                }
+
+                break
+
+            except Exception as e:
+                last_error = str(e)
+
+                logger.exception(
+                    "Sub-question %s failed on attempt %s.",
+                    index,
+                    attempt
+                )
+
+        if query_result is None:
+            query_result = {
+                "sub_question": sub_question,
+                "status": "failed",
+                "sql_query": previous_sql,
+                "attempts": attempts_used,
+                "columns": [],
+                "rows": [],
+                "row_count": 0,
+                "error": last_error
+            }
+
+        total_rows += query_result["row_count"]
+        query_results.append(query_result)
+
+    return {
+        "query_results": query_results,
+        "attempts": total_attempts,
+        "sql_query": "",
+        "columns": [],
+        "rows": [],
+        "row_count": total_rows,
+        "error": ""
+    }
 
 
-
-
+# --------------------------------------------------
+# 7. Final Answer
+# --------------------------------------------------
 
 def summarize_answer_node(
     state: TransactionRAGState
 ) -> dict:
-    """Reduce all batch summaries into a final answer."""
+    """Create a deterministic execution summary."""
 
-    summaries = state.get("chunk_summaries", [])
+    if state.get("needs_decomposition", False):
 
-    if not summaries:
-        answer = "No matching records were found."
+        results = state.get("query_results", [])
 
+        successful = sum(
+            1 for result in results
+            if result["status"] == "completed"
+        )
+
+        failed = len(results) - successful
+
+        if failed == 0:
+            status = "completed"
+            answer = (
+                f"All {successful} independent queries "
+                f"were executed successfully."
+            )
+
+        elif successful > 0:
+            status = "partial"
+            answer = (
+                f"{successful} queries completed successfully, "
+                f"while {failed} queries failed. "
+                "Check query_results for individual results."
+            )
+
+        else:
+            status = "failed"
+            answer = (
+                "All independent queries failed. "
+                "Check query_results for error details."
+            )
+
+        return {
+            "final_answer": answer,
+            "status": status
+        }
+
+    row_count = state.get("row_count", 0)
+
+    if row_count == 0:
+        answer = (
+            "The query executed successfully, "
+            "but no matching records were found."
+        )
     else:
-        answer = reduce_summaries(
-            question=state["question"],
-            summaries=summaries
+        answer = (
+            f"The query executed successfully and returned "
+            f"{row_count} rows. "
+            "See the rows field for the exact results."
         )
 
     return {
@@ -218,6 +453,10 @@ def summarize_answer_node(
         "status": "completed"
     }
 
+
+# --------------------------------------------------
+# 8. Failure
+# --------------------------------------------------
 
 def fail_node(state: TransactionRAGState) -> dict:
     """Handle failure after exhausting all retry attempts."""

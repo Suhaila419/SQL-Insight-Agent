@@ -1,5 +1,5 @@
 
-from typing import TypedDict, List, Any
+from typing import TypedDict, List, Any, Dict
 
 
 class TransactionRAGState(TypedDict):
@@ -9,8 +9,15 @@ class TransactionRAGState(TypedDict):
     error: str
     attempts: int
     columns: List[str]
-    rows: List[Any]
+    rows: List[Dict[str, Any]]
     final_answer: str
     status: str
-    chunk_summaries: list[str]
+
+    # Result processing
     row_count: int
+    chunk_summaries: List[str]
+
+    # Query decomposition
+    needs_decomposition: bool
+    sub_questions: List[str]
+    query_results: List[Dict[str, Any]]

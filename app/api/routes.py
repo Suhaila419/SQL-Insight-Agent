@@ -49,6 +49,7 @@ def get_schema():
 
 @router.post("/ask")
 def ask_question(request: QuestionRequest):
+
     initial_state = {
         "question": request.question,
         "schema": "",
@@ -60,28 +61,40 @@ def ask_question(request: QuestionRequest):
         "final_answer": "",
         "status": "running",
         "chunk_summaries": [],
-        "row_count": 0
+        "row_count": 0,
+        "needs_decomposition": False,
+        "sub_questions": [],
+        "query_results": []
     }
 
     try:
-
         result = transaction_pipeline.invoke(initial_state)
 
         response = {
             "status": result["status"],
             "question": request.question,
-            "sql_query": result["sql_query"],
-            "attempts": result["attempts"],
-            "columns": result["columns"],
-            "rows": result["rows"],
+            "needs_decomposition": result.get(
+                "needs_decomposition", False
+            ),
+            "sub_questions": result.get(
+                "sub_questions", []
+            ),
+            "sql_query": result.get("sql_query", ""),
+            "attempts": result.get("attempts", 0),
+            "columns": result.get("columns", []),
+            "rows": result.get("rows", []),
             "row_count": result.get("row_count", 0),
-            "final_answer": result["final_answer"]
+            "query_results": result.get("query_results", []),
+            "final_answer": result.get("final_answer", "")
         }
 
         return jsonable_encoder(response)
 
     except Exception:
-        logger.exception("Error while executing transaction pipeline")
+        logger.exception(
+            "Error while executing transaction pipeline"
+        )
+
         raise HTTPException(
             status_code=500,
             detail="Pipeline execution failed."
