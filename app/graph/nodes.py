@@ -14,7 +14,7 @@ from app.database.connection import (
 from app.services.llm import llm
 from app.services.decomposition import decompose_sql_question
 from app.core.config import MAX_RETRIES
-
+from app.services.visualization import build_visualization
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,8 @@ def schema_lookup_node(state: TransactionRAGState) -> dict:
         "row_count": 0,
         "query_results": [],
         "sub_questions": [],
-        "needs_decomposition": False
+        "needs_decomposition": False,
+        "visualization": {}
     }
 
 
@@ -391,11 +392,13 @@ def execute_decomposed_queries_node(
 # 7. Final Answer
 # --------------------------------------------------
 
+
 def summarize_answer_node(
     state: TransactionRAGState
 ) -> dict:
-    """Create a deterministic execution summary."""
+    """Create execution summary and visualization metadata."""
 
+    # Multiple independent queries
     if state.get("needs_decomposition", False):
 
         results = state.get("query_results", [])
@@ -407,11 +410,30 @@ def summarize_answer_node(
 
         failed = len(results) - successful
 
+        # Generate visualization metadata for each result separately.
+        for result in results:
+            if result["status"] == "completed":
+                result["visualization"] = build_visualization(
+                    question=result["sub_question"],
+                    columns=result["columns"],
+                    rows=result["rows"]
+                )
+            else:
+                result["visualization"] = {
+                    "enabled": False,
+                    "chart_type": "table",
+                    "title": "Query Results",
+                    "x_axis": None,
+                    "y_axis": None,
+                    "series": [],
+                    "reason": "Query execution failed."
+                }
+
         if failed == 0:
             status = "completed"
             answer = (
                 f"All {successful} independent queries "
-                f"were executed successfully."
+                "were executed successfully."
             )
 
         elif successful > 0:
@@ -430,11 +452,28 @@ def summarize_answer_node(
             )
 
         return {
+            "query_results": results,
+            "visualization": {
+                "enabled": False,
+                "chart_type": "table",
+                "title": "Multiple Query Results",
+                "x_axis": None,
+                "y_axis": None,
+                "series": [],
+                "reason": "Each independent query has its own visualization."
+            },
             "final_answer": answer,
             "status": status
         }
 
+    # Single query
     row_count = state.get("row_count", 0)
+
+    visualization = build_visualization(
+        question=state["question"],
+        columns=state.get("columns", []),
+        rows=state.get("rows", [])
+    )
 
     if row_count == 0:
         answer = (
@@ -449,6 +488,7 @@ def summarize_answer_node(
         )
 
     return {
+        "visualization": visualization,
         "final_answer": answer,
         "status": "completed"
     }

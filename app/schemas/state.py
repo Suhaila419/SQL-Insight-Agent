@@ -21,3 +21,7 @@ class TransactionRAGState(TypedDict):
     needs_decomposition: bool
     sub_questions: List[str]
     query_results: List[Dict[str, Any]]
+    
+    # Automatic visualization
+    visualization: Dict[str, Any]
+    

@@ -64,7 +64,8 @@ def ask_question(request: QuestionRequest):
         "row_count": 0,
         "needs_decomposition": False,
         "sub_questions": [],
-        "query_results": []
+        "query_results": [],
+        "visualization": {}
     }
 
     try:
@@ -85,7 +86,8 @@ def ask_question(request: QuestionRequest):
             "rows": result.get("rows", []),
             "row_count": result.get("row_count", 0),
             "query_results": result.get("query_results", []),
-            "final_answer": result.get("final_answer", "")
+            "final_answer": result.get("final_answer", ""),
+            "visualization": result.get("visualization", {}),
         }
 
         return jsonable_encoder(response)
