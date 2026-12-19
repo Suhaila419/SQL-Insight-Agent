@@ -1,6 +1,9 @@
 # Dependencies
 node_modules
 
+#figma
+.figma
+
 # Logs
 pnpm-debug.log*
 npm-debug.log*
