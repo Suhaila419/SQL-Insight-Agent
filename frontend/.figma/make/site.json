@@ -1,0 +1,11 @@
+{
+  "title": "SQL Insight Agent",
+  "description": "Ask questions about your SQL Server data and inspect the answers, generated SQL, and interactive charts.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}

@@ -6,6 +6,8 @@ load_dotenv()
 from fastapi import FastAPI
 
 from app.api.routes import router
+from fastapi.middleware.cors import CORSMiddleware
+
 
 
 app = FastAPI(
@@ -14,4 +16,16 @@ app = FastAPI(
     version="1.0.0"
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:8443",
+        "http://127.0.0.1:8443",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 app.include_router(router)
+
